@@ -14,7 +14,7 @@ import torch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
-VARIANT_FILES = ["heuristic_sota.pkl", "heuristic_common.pkl", "heuristic_full.pkl"]
+DEFAULT_MODELS = "image-gs-predictor.pkl"
 
 FEATURES = [
     "width", "height", "num_pixels", "file_size_bytes",
@@ -22,19 +22,10 @@ FEATURES = [
     "edge_density", "laplacian_var", "color_entropy",
 ]
 
-TARGET_B = [25, 28, 30, 32, 35, 38]
-TARGET_A = [1, 2, 3, 5]
+TARGETS = [25, 28, 30, 32, 35, 38]
 
 PILOT_N = 1000
 PILOT_STEPS = 400
-
-
-def find_default_models():
-    for name in VARIANT_FILES:
-        path = SCRIPT_DIR / name
-        if path.exists():
-            return path
-    return SCRIPT_DIR / VARIANT_FILES[0]
 
 
 # Image features
@@ -77,7 +68,7 @@ def laplacian_var(gray):
 def color_entropy(bgr):
     channels = bgr.shape[2] if bgr.ndim == 3 else 1
     entropies = []
-    for c in range(channels):
+    for c in range(min(3, channels)):
         ch = bgr[:, :, c] if bgr.ndim == 3 else bgr
         hist, _ = np.histogram(ch, bins=256, range=(0, 256))
         hist = hist[hist > 0]
@@ -159,21 +150,16 @@ def train(image_path, n, max_steps, device):
 
 # Prediction
 
-def model_key(target_mode, target_value, pilot):
-    suffix = "pilot" if pilot else "no_pilot"
-    return f"{target_mode}_{int(target_value)}dB_{suffix}"
-
-
 def round_steps(value):
     return int(max(500, min(10000, round(value / 100) * 100)))
 
 
-def predict_n_and_steps(models, features, target_mode, target_value, pilot, pilot_psnr=None):
-    key = model_key(target_mode, target_value, pilot)
+def predict_n_and_steps(models, features, target, pilot, pilot_psnr=None):
+    key = f"B_{int(target)}dB_{'pilot' if pilot else 'no_pilot'}"
     if key not in models["n_models"]:
         raise ValueError(f"No N-model '{key}' in this pickle. "
                          f"Available: {sorted(models['n_models'])}.")
-    iter_key = "iter_model_pilot" if pilot else "iter_model_no_pilot"
+    iter_key = "iter_p95" if pilot else "iter_np95"
     if iter_key not in models:
         raise ValueError(f"No iteration model '{iter_key}' in this pickle.")
 
@@ -188,18 +174,16 @@ def predict_n_and_steps(models, features, target_mode, target_value, pilot, pilo
 # Main
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Image-GS heuristic: pick N and steps, then train.")
+    p = argparse.ArgumentParser(description="Predict N and training steps for Image-GS, then train.")
     p.add_argument("input", help="Path to the input image.")
-    p.add_argument("--target-mode", choices=["A", "B"], default="B",
-                   help="A: relative tolerance vs per-image best PSNR. B: absolute PSNR threshold.")
-    p.add_argument("--target-value", type=float, default=35.0,
-                   help="B: target PSNR in dB (25, 28, 30, 32, 35, 38). A: tolerance in dB (1, 2, 3, 5).")
-    p.add_argument("--no-pilot", action="store_true",
-                   help="Disable the pilot training step (on by default).")
+    p.add_argument("--target", type=float, default=35.0,
+                   help="Target PSNR in dB (25, 28, 30, 32, 35, 38).")
+    p.add_argument("--pilot", action="store_true",
+                   help=f"Add the pilot feature: a short training (N={PILOT_N}, {PILOT_STEPS} steps) before prediction.")
     p.add_argument("--output", default=None,
                    help="Output path. Default: <input_stem>.pt next to this script.")
     p.add_argument("--models", default=None,
-                   help="Path to a heuristic pickle. Default: smallest present variant.")
+                   help=f"Path to a model pickle. Default: {DEFAULT_MODELS} next to this script.")
     p.add_argument("--device", default="cuda:0", help="Torch device.")
     p.add_argument("--dry-run", action="store_true", help="Predict only, do not train.")
     return p.parse_args()
@@ -207,29 +191,26 @@ def parse_args():
 
 def main():
     args = parse_args()
-    pilot = not args.no_pilot
-    target_mode = args.target_mode
-    target_value = args.target_value
-
-    available = TARGET_B if target_mode == "B" else TARGET_A
-    if int(target_value) not in available:
-        target_value = min(available, key=lambda v: abs(v - target_value))
-        print(f"Target {target_mode}={args.target_value} not trained. Using closest: {target_value}.")
+    pilot = args.pilot
+    target = args.target
+    if target not in TARGETS:
+        target = min(TARGETS, key=lambda v: abs(v - args.target))
+        print(f"Target {args.target} dB not trained. Using closest: {target} dB.")
 
     input_path = Path(args.input).resolve()
     if not input_path.exists():
         sys.exit(f"Input not found: {input_path}")
 
-    models_path = Path(args.models).resolve() if args.models else find_default_models()
+    models_path = Path(args.models).resolve() if args.models else SCRIPT_DIR / DEFAULT_MODELS
     if not models_path.exists():
         sys.exit(f"Models file not found: {models_path}\n"
-                 f"Download a heuristic pickle from the models-v1 release and place it next to "
-                 f"predict.py, or pass --models with an explicit path.")
+                 f"Download {DEFAULT_MODELS} from the models-v2 release and place it next to "
+                 f"predict.py, run train_models.py, or pass --models with an explicit path.")
 
     output_path = Path(args.output).resolve() if args.output else SCRIPT_DIR / f"{input_path.stem}.pt"
 
     print(f"Input:  {input_path}")
-    print(f"Target: {target_mode}={target_value} dB")
+    print(f"Target: {target} dB")
     print(f"Pilot:  {'on' if pilot else 'off'}")
     print(f"Device: {args.device}")
 
@@ -249,7 +230,7 @@ def main():
         pilot_psnr = pilot_result["final_psnr"]
         print(f"  pilot PSNR={pilot_psnr:.2f} dB")
 
-    n, steps = predict_n_and_steps(models, features, target_mode, target_value, pilot, pilot_psnr)
+    n, steps = predict_n_and_steps(models, features, target, pilot, pilot_psnr)
     print(f"Prediction: N={n}, steps={steps}")
 
     if args.dry_run:
@@ -266,8 +247,7 @@ def main():
     torch.save({
         **state,
         "input_path": str(input_path),
-        "target_mode": target_mode,
-        "target_value": target_value,
+        "target_psnr": target,
         "pilot": pilot,
         "pilot_psnr": pilot_psnr,
         "predicted_n": n,

@@ -1,0 +1,7 @@
+# Versions used to train the released models (bit-identical results on x86-64).
+# PyTorch and Image-GS itself: install as described in https://github.com/NYU-ICL/image-gs
+numpy==2.1.3
+scikit-learn==1.6.1
+scipy==1.14.1
+joblib==1.4.2
+opencv-python-headless==4.10.0.84
